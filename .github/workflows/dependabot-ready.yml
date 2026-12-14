@@ -114,20 +114,20 @@ jobs:
             return $status
           }
 
-          # Removes the label from PR $pr if it's there. Succeeds if it's absent,
-          # or gone after a failed removal; fails only if it may still be there.
+          # Removes the label from PR $pr. It always tries the removal first,
+          # rather than reading the labels and acting on what it finds, so a
+          # failed read can't keep the label on. Succeeds if the label is gone
+          # (GitHub answers 404 if it was never there), or is confirmed absent
+          # after a failed removal; fails if it may still be on the PR.
           remove_label() {
-            local labels
-            if ! labels=$(gh api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
-              echo "::error::Couldn't read the labels on PR #$pr."
-              return 1
-            fi
-            if ! grep -qxF "$LABEL" <<< "$labels"; then
+            local err labels
+            if err=$(gh api -X DELETE "repos/$REPO/issues/$pr/labels/$label_path" 2>&1 > /dev/null); then
               return 0
             fi
-            if gh api -X DELETE "repos/$REPO/issues/$pr/labels/$label_path" > /dev/null; then
+            if grep -q '(HTTP 404)' <<< "$err"; then
               return 0
             fi
+            echo "Removing the label failed: $err"
             if ! labels=$(gh api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
               echo "::error::Couldn't remove the \"$LABEL\" label from PR #$pr, or check whether it's still there."
               return 1
