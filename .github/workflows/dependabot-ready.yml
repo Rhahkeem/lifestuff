@@ -318,8 +318,9 @@ jobs:
             # carry on, and fail at the end. The approval alone isn't retried:
             # a repeat after an error that hid a success would approve twice.
             if ! dismiss_approvals ".commit_id != \"$sha\"" "Superseded by $sha."; then status=1; fi
-            if ! approved=$(gh_retry api "repos/$REPO/pulls/$pr/reviews" --paginate \
-              --jq "[.[] | select(.user.login == \"github-actions[bot]\" and .state == \"APPROVED\" and .commit_id == \"$sha\")] | length"); then
+            # Slurp the pages first: --jq would count each page on its own.
+            if ! approved=$(gh_retry api "repos/$REPO/pulls/$pr/reviews?per_page=100" --paginate |
+              jq -s --arg sha "$sha" '[.[][] | select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id == $sha)] | length'); then
               echo "::error::Couldn't list the reviews on PR #$pr."
               status=1
             elif [ "$approved" = "0" ] && ! gh api "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$sha" \
