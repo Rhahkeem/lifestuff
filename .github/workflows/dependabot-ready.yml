@@ -33,8 +33,10 @@ on:
   # leave the old head's readiness in place. Its token has write access even
   # when Dependabot pushed, and it runs this file from main, so this event is
   # safe as long as the workflow never checks out or runs PR code.
+  # A draft can't merge either, and turning a PR into one changes neither its
+  # head nor its checks, so its draft state needs its own events.
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, converted_to_draft, ready_for_review]
   # Main requires branches to be up to date, so a push to main can stop a PR
   # from merging without changing its head or its checks.
   push:
@@ -79,7 +81,8 @@ jobs:
       group: dependabot-ready
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Retries can add up to 9s a call while GitHub is having trouble.
+    timeout-minutes: 10
     name: Label and approve when every check passes
     steps:
       - name: Reconcile every open Dependabot pull request
@@ -91,6 +94,27 @@ jobs:
 
           label_path=$(jq -rn --arg l "$LABEL" '$l | @uri')
 
+          # Runs gh with these arguments up to 3 times, so one transient error
+          # (a 5xx, a 429, a dropped connection) can't decide a run. Any other
+          # 4xx answer is final. Prints gh's output, and the last attempt's
+          # errors on stderr. Only for calls that are safe to repeat.
+          gh_err=$(mktemp)
+          gh_retry() {
+            local attempt out
+            for attempt in 1 2 3; do
+              if out=$(gh "$@" 2> "$gh_err"); then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              if grep -qE '\(HTTP 4[0-9]{2}\)' "$gh_err" && ! grep -qF '(HTTP 429)' "$gh_err"; then
+                break
+              fi
+              if [ $attempt -lt 3 ]; then sleep $((attempt * 3)); fi
+            done
+            cat "$gh_err" >&2
+            return 1
+          }
+
           # The helpers below return a status instead of exiting, so one failing
           # never stops another from running. They report every failure
           # explicitly: set -e doesn't apply inside a function called from an if.
@@ -99,13 +123,13 @@ jobs:
           # condition $1, with the message $2.
           dismiss_approvals() {
             local ids id status=0
-            if ! ids=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate \
+            if ! ids=$(gh_retry api "repos/$REPO/pulls/$pr/reviews" --paginate \
               --jq ".[] | select(.user.login == \"github-actions[bot]\" and .state == \"APPROVED\" and ($1)) | .id"); then
               echo "::error::Couldn't list the reviews on PR #$pr."
               return 1
             fi
             for id in $ids; do
-              if ! gh api -X PUT "repos/$REPO/pulls/$pr/reviews/$id/dismissals" \
+              if ! gh_retry api -X PUT "repos/$REPO/pulls/$pr/reviews/$id/dismissals" \
                 -f message="$2" -f event=DISMISS > /dev/null; then
                 echo "::error::Couldn't dismiss approval $id on PR #$pr."
                 status=1
@@ -121,14 +145,14 @@ jobs:
           # after a failed removal; fails if it may still be on the PR.
           remove_label() {
             local err labels
-            if err=$(gh api -X DELETE "repos/$REPO/issues/$pr/labels/$label_path" 2>&1 > /dev/null); then
+            if err=$(gh_retry api -X DELETE "repos/$REPO/issues/$pr/labels/$label_path" 2>&1 > /dev/null); then
               return 0
             fi
             if grep -q '(HTTP 404)' <<< "$err"; then
               return 0
             fi
             echo "Removing the label failed: $err"
-            if ! labels=$(gh api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
+            if ! labels=$(gh_retry api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
               echo "::error::Couldn't remove the \"$LABEL\" label from PR #$pr, or check whether it's still there."
               return 1
             fi
@@ -165,14 +189,14 @@ jobs:
             # Every check and status on the head, as "bucket<TAB>name" lines.
             # This catches any check, including ones not in REQUIRED_WORKFLOWS.
             local check_runs statuses results runs path conclusion pr_state head merge_state attempt approved
-            if ! check_runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" --paginate |
+            if ! check_runs=$(gh_retry api "repos/$REPO/commits/$sha/check-runs?per_page=100" --paginate |
               jq -r '.check_runs[]
                 | (if .status != "completed" then "pending"
                    elif .conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped" then "pass"
                    else "fail" end) + "\t" + .name'); then
               clear_ready "couldn't read the check runs on $sha" fail
             fi
-            if ! statuses=$(gh api "repos/$REPO/commits/$sha/status" |
+            if ! statuses=$(gh_retry api "repos/$REPO/commits/$sha/status" |
               jq -r '.statuses[]
                 | (if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end)
                   + "\t" + .context'); then
@@ -190,7 +214,7 @@ jobs:
             fi
 
             # The latest run of each workflow on the head, as "path<TAB>conclusion".
-            if ! runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" --paginate |
+            if ! runs=$(gh_retry api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" --paginate |
               jq -rs '[.[].workflow_runs[]]
                 | group_by(.path)[]
                 | max_by(.created_at)
@@ -213,7 +237,7 @@ jobs:
             # out in the background after a change, reporting "unknown" until
             # it's done, so give it a little time.
             for attempt in 1 2 3 4 5 6; do
-              if ! pr_state=$(gh api "repos/$REPO/pulls/$pr" --jq '"\(.head.sha) \(.mergeable_state)"'); then
+              if ! pr_state=$(gh_retry api "repos/$REPO/pulls/$pr" --jq '"\(.head.sha) \(.mergeable_state)"'); then
                 clear_ready "couldn't re-read the pull request" fail
               fi
               if [ "${pr_state#* }" != unknown ] || [ $attempt = 6 ]; then break; fi
@@ -236,16 +260,17 @@ jobs:
             local status=0
             gh label create "$LABEL" -R "$REPO" --color 0E8A16 \
               --description "Dependabot PR whose checks all passed" 2> /dev/null || true
-            if ! gh api "repos/$REPO/issues/$pr/labels" -f "labels[]=$LABEL" > /dev/null; then
+            if ! gh_retry api "repos/$REPO/issues/$pr/labels" -f "labels[]=$LABEL" > /dev/null; then
               echo "::error::Couldn't add the \"$LABEL\" label to PR #$pr."
               status=1
             fi
 
             # Approvals for older commits are stale; keep only one for this head.
             # Failing to dismiss one doesn't make this head any less ready, so
-            # carry on, and fail at the end.
+            # carry on, and fail at the end. The approval alone isn't retried:
+            # a repeat after an error that hid a success would approve twice.
             if ! dismiss_approvals ".commit_id != \"$sha\"" "Superseded by $sha."; then status=1; fi
-            if ! approved=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate \
+            if ! approved=$(gh_retry api "repos/$REPO/pulls/$pr/reviews" --paginate \
               --jq "[.[] | select(.user.login == \"github-actions[bot]\" and .state == \"APPROVED\" and .commit_id == \"$sha\")] | length"); then
               echo "::error::Couldn't list the reviews on PR #$pr."
               status=1
@@ -263,7 +288,7 @@ jobs:
 
           # Every open pull request Dependabot opened from this repository, as
           # "number:head" entries.
-          prs=$(gh api "repos/$REPO/pulls?state=open&per_page=100" --paginate |
+          prs=$(gh_retry api "repos/$REPO/pulls?state=open&per_page=100" --paginate |
             jq -r --arg repo "$REPO" '.[]
               | select(.user.login == "dependabot[bot]" and .head.repo.full_name == $repo)
               | "\(.number):\(.head.sha)"')
