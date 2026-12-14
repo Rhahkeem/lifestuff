@@ -27,6 +27,14 @@ on:
   workflow_run:
     workflows: [Rust CI]
     types: [requested, in_progress, completed]
+  # A new head on a Dependabot PR. Rust CI's pull_request run covers this
+  # too, but GitHub skips pull_request workflows while a PR has a merge
+  # conflict; pull_request_target still runs, so a conflicting push can't
+  # leave the old head's readiness in place. Its token has write access even
+  # when Dependabot pushed, and it runs this file from main, so this event is
+  # safe as long as the workflow never checks out or runs PR code.
+  pull_request_target:
+    types: [opened, synchronize, reopened]
   # Main requires branches to be up to date, so a push to main can stop a PR
   # from merging without changing its head or its checks.
   push:
@@ -41,13 +49,6 @@ permissions:
   issues: write
   pull-requests: write
   statuses: read
-
-# One run at a time, so two runs can't both approve, or interleave an approval
-# with a clear-up. GitHub keeps only the newest pending run, which is safe
-# because each run reconciles every PR from scratch.
-concurrency:
-  group: dependabot-ready
-  cancel-in-progress: false
 
 env:
   LABEL: ready to merge
@@ -65,7 +66,18 @@ jobs:
       github.event_name == 'push' || (
         github.event.workflow_run.head_repository.full_name == github.repository &&
         startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      ) || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        startsWith(github.event.pull_request.head.ref, 'dependabot/')
       )
+    # One reconciliation at a time, so two can't both approve, or interleave an
+    # approval with a clear-up. GitHub keeps only the newest pending one, which
+    # is safe because each reconciles every PR from scratch. It's on the job,
+    # not the workflow, so a run the filter above skips (Rust CI on an ordinary
+    # PR, say) can't take the pending slot from one that would reconcile.
+    concurrency:
+      group: dependabot-ready
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     name: Label and approve when every check passes
