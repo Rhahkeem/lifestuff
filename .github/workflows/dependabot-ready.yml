@@ -1,0 +1,210 @@
+name: Mark Passing Dependabot PRs
+
+# Approves a Dependabot pull request and labels it "ready to merge" once every
+# check on its head commit has passed, so merging is a single click. It never
+# merges: that stays a person's call, after a look at the changes.
+#
+# The approval carries no weight of its own (main's protection requires the
+# Rust CI checks but no reviews); the label is the signal.
+#
+# Every run reconciles the pull request's current state rather than acting on
+# the event that triggered it: it reads the PR's head now, and either approves
+# and labels that head, or clears the label and any approval. So a run that
+# GitHub drops from the concurrency queue loses nothing, as a later run reaches
+# the same answer, and it doesn't matter who pushed the commit or started CI.
+#
+# It doesn't check out or run pull request code.
+
+on:
+  # Every workflow that reports a check on a Dependabot pull request, from its
+  # pull_request or its push. "requested" clears readiness as soon as a new
+  # commit's CI starts, and "in_progress" covers manual re-runs, which don't
+  # send "requested"; "completed" lets whichever finishes last approve.
+  # These runs get a write token even when Dependabot triggered the CI, unlike
+  # a pull_request run. Keep in step with REQUIRED_WORKFLOWS below.
+  workflow_run:
+    workflows: [Rust CI]
+    types: [requested, in_progress, completed]
+
+# Every scope not listed is none, so reading check runs, statuses and workflow
+# runs needs its own entry.
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: read
+
+# One run at a time per pull request branch, so two runs can't both approve,
+# or interleave an approval with a clear-up. GitHub keeps only the newest
+# pending run, which is safe because each run reconciles from scratch.
+concurrency:
+  group: dependabot-ready-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+env:
+  LABEL: ready to merge
+  # Each of these workflows must have a successful latest run on the head
+  # commit, matched by file path rather than check name, so a workflow that
+  # hasn't started yet still counts as missing.
+  REQUIRED_WORKFLOWS: >-
+    .github/workflows/rust-tests.yml
+
+jobs:
+  reconcile:
+    # A cheap pre-filter only. The script decides eligibility from the pull
+    # request itself: opened by Dependabot, from this repository, still open.
+    if: >-
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push') &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    name: Approve and label when every check passes
+    steps:
+      - name: Reconcile approval and label with the current head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          # The open pull request from this branch, if Dependabot opened it from
+          # this repository, and its head as of now.
+          match=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$BRANCH" --paginate |
+            jq -r --arg repo "$REPO" '.[]
+              | select(.user.login == "dependabot[bot]" and .head.repo.full_name == $repo)
+              | "\(.number) \(.head.sha)"' |
+            head -n 1)
+          if [ -z "$match" ]; then
+            echo "No open Dependabot pull request from $BRANCH; nothing to do."
+            exit 0
+          fi
+          pr=${match%% *}
+          sha=${match#* }
+          echo "PR #$pr, head $sha"
+
+          label_path=$(jq -rn --arg l "$LABEL" '$l | @uri')
+
+          # The two cleanup helpers return a status instead of exiting, so one
+          # failing never stops the other from running. They report every
+          # failure explicitly: set -e doesn't apply inside a function called
+          # from an if.
+
+          # Dismisses this workflow's approvals that match the jq condition $1.
+          dismiss_approvals() {
+            local ids id status=0
+            if ! ids=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and .state == \"APPROVED\" and ($1)) | .id"); then
+              echo "::error::Couldn't list the reviews on PR #$pr."
+              return 1
+            fi
+            for id in $ids; do
+              if ! gh api -X PUT "repos/$REPO/pulls/$pr/reviews/$id/dismissals" \
+                -f message="$2" -f event=DISMISS > /dev/null; then
+                echo "::error::Couldn't dismiss approval $id on PR #$pr."
+                status=1
+              fi
+            done
+            return $status
+          }
+
+          # Removes the label if it's there. Succeeds if it's absent, or gone
+          # after a failed removal; fails only if it may still be on the PR.
+          remove_label() {
+            local labels
+            if ! labels=$(gh api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
+              echo "::error::Couldn't read the labels on PR #$pr."
+              return 1
+            fi
+            if ! grep -qxF "$LABEL" <<< "$labels"; then
+              return 0
+            fi
+            if gh api -X DELETE "repos/$REPO/issues/$pr/labels/$label_path" > /dev/null; then
+              return 0
+            fi
+            if ! labels=$(gh api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
+              echo "::error::Couldn't remove the \"$LABEL\" label from PR #$pr, or check whether it's still there."
+              return 1
+            fi
+            if grep -qxF "$LABEL" <<< "$labels"; then
+              echo "::error::Couldn't remove the \"$LABEL\" label from PR #$pr."
+              return 1
+            fi
+            return 0
+          }
+
+          # Clears the label and every approval this workflow gave, whatever
+          # commit it was for, then ends the run: failed if either cleanup did.
+          clear_ready() {
+            echo "Not ready ($1); clearing any label and approval."
+            local status=0
+            if ! remove_label; then status=1; fi
+            if ! dismiss_approvals "true" "Not ready at $sha: $1."; then status=1; fi
+            exit $status
+          }
+
+          # Every check and status on the head, as "bucket<TAB>name" lines. This
+          # catches any check, including ones not in REQUIRED_WORKFLOWS. A failed
+          # query fails the job, so it can't pass for "no checks yet".
+          check_runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" --paginate |
+            jq -r '.check_runs[]
+              | (if .status != "completed" then "pending"
+                 elif .conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped" then "pass"
+                 else "fail" end) + "\t" + .name')
+          statuses=$(gh api "repos/$REPO/commits/$sha/status" |
+            jq -r '.statuses[]
+              | (if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end)
+                + "\t" + .context')
+          results=$(printf '%s\n%s\n' "$check_runs" "$statuses" | sed '/^$/d')
+          echo "Checks:"
+          echo "${results:-none}"
+
+          if grep -q '^fail' <<< "$results"; then
+            clear_ready "a check failed or was cancelled"
+          fi
+          if grep -q '^pending' <<< "$results"; then
+            clear_ready "checks still running"
+          fi
+
+          # The latest run of each workflow on the head, as "path<TAB>conclusion".
+          runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" --paginate |
+            jq -rs '[.[].workflow_runs[]]
+              | group_by(.path)[]
+              | max_by(.created_at)
+              | "\(.path)\t\(if .status == "completed" then .conclusion else "pending" end)"')
+          echo "Workflows:"
+          echo "${runs:-none}"
+          for path in $REQUIRED_WORKFLOWS; do
+            conclusion=$(awk -F '\t' -v p="$path" '$1 == p { print $2 }' <<< "$runs")
+            if [ "$conclusion" != "success" ]; then
+              clear_ready "$path is ${conclusion:-not started}"
+            fi
+          done
+
+          # Re-read the head: a push since the lookup makes these results stale,
+          # and that push's own CI runs will reconcile again.
+          head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
+          if [ "$head" != "$sha" ]; then
+            clear_ready "head moved to $head"
+          fi
+
+          # Approvals for older commits are stale; keep only one for this head.
+          # Failing to dismiss one doesn't make this head any less ready, so
+          # carry on, and fail the run at the end.
+          status=0
+          if ! dismiss_approvals ".commit_id != \"$sha\"" "Superseded by $sha."; then status=1; fi
+          approved=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate \
+            --jq "[.[] | select(.user.login == \"github-actions[bot]\" and .state == \"APPROVED\" and .commit_id == \"$sha\")] | length")
+          if [ "$approved" = "0" ]; then
+            gh api "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$sha" \
+              -f body="Every check passed on $sha. Ready to squash-merge after a look at the changes." > /dev/null
+          fi
+
+          gh label create "$LABEL" -R "$REPO" --color 0E8A16 \
+            --description "Dependabot PR whose checks all passed" 2> /dev/null || true
+          gh pr edit "$pr" -R "$REPO" --add-label "$LABEL" > /dev/null
+          echo "Approved and labelled PR #$pr at $sha." >> "$GITHUB_STEP_SUMMARY"
+          exit $status
