@@ -81,7 +81,8 @@ jobs:
       group: dependabot-ready
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    # Retries can add up to 9s a call while GitHub is having trouble.
+    # Retries wait at most until 7 minutes in (retry_budget below), leaving
+    # time to finish.
     timeout-minutes: 10
     name: Label and approve when every check passes
     steps:
@@ -94,22 +95,69 @@ jobs:
 
           label_path=$(jq -rn --arg l "$LABEL" '$l | @uri')
 
-          # Runs gh with these arguments up to 3 times, so one transient error
-          # (a 5xx, a 429, a dropped connection) can't decide a run. Any other
-          # 4xx answer is final. Prints gh's output, and the last attempt's
-          # errors on stderr. Only for calls that are safe to repeat.
+          # Runs gh with these arguments, retrying what GitHub says is worth
+          # retrying, so one transient error can't decide a run:
+          # - throttling (a 429, or a 403 with rate-limit signs, as opposed to
+          #   a permissions 403): waits as long as GitHub asks, from
+          #   Retry-After, or until X-RateLimit-Reset when the quota is spent,
+          #   or a minute when it says neither;
+          # - a 5xx, or no answer at all: waits 3s, then 6s, then 9s;
+          # - any other 4xx (a 404, a permissions 403) is final.
+          # Up to 4 attempts, and never a wait that would end more than
+          # retry_budget seconds into the step, inside the job's timeout.
+          # Prints the response bodies, and the last attempt's errors on
+          # stderr. Only for calls that are safe to repeat.
+          retry_budget=420
+          gh_out=$(mktemp)
           gh_err=$(mktemp)
           gh_retry() {
-            local attempt out
-            for attempt in 1 2 3; do
-              if out=$(gh "$@" 2> "$gh_err"); then
-                printf '%s\n' "$out"
+            local attempt code retry_after remaining reset delay
+            for attempt in 1 2 3 4; do
+              if gh "$@" --include > "$gh_out" 2> "$gh_err"; then
+                # --include puts a status line and headers, then a blank line,
+                # before each page's body. Drop them.
+                awk 'hdr { if ($0 ~ /^\r?$/) hdr = 0; next }
+                     /^HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { hdr = 1; next }
+                     { print }' "$gh_out"
                 return 0
               fi
-              if grep -qE '\(HTTP 4[0-9]{2}\)' "$gh_err" && ! grep -qF '(HTTP 429)' "$gh_err"; then
+
+              # The last response's status and retry headers; "-" if absent.
+              read -r code retry_after remaining reset <<< "$(awk '
+                /^HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { code = $2; ra = rem = rst = "-"; hdr = 1; next }
+                hdr && /^\r?$/ { hdr = 0; next }
+                hdr {
+                  k = tolower($1); v = $2; sub(/\r$/, "", v)
+                  if (k == "retry-after:") ra = v
+                  else if (k == "x-ratelimit-remaining:") rem = v
+                  else if (k == "x-ratelimit-reset:") rst = v
+                }
+                END { print (code == "" ? "-" : code), (ra == "" ? "-" : ra), (rem == "" ? "-" : rem), (rst == "" ? "-" : rst) }
+              ' "$gh_out")"
+
+              if [ "$code" = 429 ] || { [ "$code" = 403 ] && {
+                [ "$retry_after" != - ] || [ "$remaining" = 0 ] || grep -qi 'rate limit' "$gh_out" "$gh_err"; }; }; then
+                if [[ $retry_after =~ ^[0-9]+$ ]]; then
+                  delay=$retry_after
+                elif [ "$remaining" = 0 ] && [[ $reset =~ ^[0-9]+$ ]]; then
+                  delay=$((reset - $(date +%s) + 1))
+                  if [ $delay -lt 1 ]; then delay=1; fi
+                else
+                  delay=60
+                fi
+              elif [[ $code =~ ^4 ]]; then
+                break
+              else
+                delay=$((attempt * 3))
+              fi
+
+              if [ $attempt = 4 ]; then break; fi
+              if [ $((SECONDS + delay)) -gt $retry_budget ]; then
+                echo "Not retrying: waiting ${delay}s would run past this job's time budget." >&2
                 break
               fi
-              if [ $attempt -lt 3 ]; then sleep $((attempt * 3)); fi
+              echo "GitHub answered ${code/-/nothing}; retrying in ${delay}s." >&2
+              sleep "$delay"
             done
             cat "$gh_err" >&2
             return 1
