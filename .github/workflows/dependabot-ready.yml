@@ -1,0 +1,363 @@
+name: Mark Passing Dependabot PRs
+
+# Labels a Dependabot pull request "ready to merge" and approves it once every
+# check on its head commit has passed and GitHub will merge it, so merging is a
+# single click. It never merges: that stays a person's call, after a look at
+# the changes.
+#
+# The approval carries no weight of its own (main's protection requires the
+# Rust CI checks but no reviews); the label is the signal.
+#
+# Every run reconciles every open Dependabot pull request from scratch rather
+# than acting on the event that triggered it: it reads each PR's head now, and
+# either labels and approves that head, or clears the label and any approval.
+# So a run that GitHub drops from the concurrency queue loses nothing, as a
+# later run reaches the same answer, and it doesn't matter who pushed the
+# commit or started CI.
+#
+# It doesn't check out or run pull request code.
+
+on:
+  # Every workflow that reports a check on a Dependabot pull request.
+  # "requested" clears readiness as soon as a new commit's CI starts, and
+  # "in_progress" covers manual re-runs, which don't send "requested";
+  # "completed" lets whichever finishes last approve. These runs get a write
+  # token even when Dependabot triggered the CI, unlike a pull_request run.
+  # Keep in step with REQUIRED_WORKFLOWS below.
+  workflow_run:
+    workflows: [Rust CI]
+    types: [requested, in_progress, completed]
+  # A new head on a Dependabot PR. Rust CI's pull_request run covers this
+  # too, but GitHub skips pull_request workflows while a PR has a merge
+  # conflict; pull_request_target still runs, so a conflicting push can't
+  # leave the old head's readiness in place. Its token has write access even
+  # when Dependabot pushed, and it runs this file from main, so this event is
+  # safe as long as the workflow never checks out or runs PR code.
+  # A draft can't merge either, and turning a PR into one changes neither its
+  # head nor its checks, so its draft state needs its own events.
+  pull_request_target:
+    types: [opened, synchronize, reopened, converted_to_draft, ready_for_review]
+  # Main requires branches to be up to date, so a push to main can stop a PR
+  # from merging without changing its head or its checks.
+  push:
+    branches: [main]
+
+# Every scope not listed is none, so reading check runs, statuses and workflow
+# runs needs its own entry.
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: read
+
+env:
+  LABEL: ready to merge
+  # Each of these workflows must have a successful latest run on the head
+  # commit, matched by file path rather than check name, so a workflow that
+  # hasn't started yet still counts as missing.
+  REQUIRED_WORKFLOWS: >-
+    .github/workflows/rust-tests.yml
+
+jobs:
+  reconcile:
+    # A cheap pre-filter only: skip CI runs that can't concern a Dependabot PR.
+    # The script decides eligibility from each pull request itself.
+    if: >-
+      github.event_name == 'push' || (
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      ) || (
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        startsWith(github.event.pull_request.head.ref, 'dependabot/')
+      )
+    # One reconciliation at a time, so two can't both approve, or interleave an
+    # approval with a clear-up. GitHub keeps only the newest pending one, which
+    # is safe because each reconciles every PR from scratch. It's on the job,
+    # not the workflow, so a run the filter above skips (Rust CI on an ordinary
+    # PR, say) can't take the pending slot from one that would reconcile.
+    concurrency:
+      group: dependabot-ready
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    # Retries wait at most until 7 minutes in (retry_budget below), leaving
+    # time to finish.
+    timeout-minutes: 10
+    name: Label and approve when every check passes
+    steps:
+      - name: Reconcile every open Dependabot pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          label_path=$(jq -rn --arg l "$LABEL" '$l | @uri')
+
+          # Runs gh with these arguments, retrying what GitHub says is worth
+          # retrying, so one transient error can't decide a run:
+          # - throttling (a 429, or a 403 with rate-limit signs, as opposed to
+          #   a permissions 403): waits as long as GitHub asks, from
+          #   Retry-After, or until X-RateLimit-Reset when the quota is spent,
+          #   or a minute when it says neither;
+          # - a 5xx, or no answer at all: waits 3s, then 6s, then 9s;
+          # - any other 4xx (a 404, a permissions 403) is final.
+          # Up to 4 attempts, and never a wait that would end more than
+          # retry_budget seconds into the step, inside the job's timeout.
+          # Prints the response bodies, and the last attempt's errors on
+          # stderr. Only for calls that are safe to repeat.
+          retry_budget=420
+          gh_out=$(mktemp)
+          gh_err=$(mktemp)
+          gh_retry() {
+            local attempt code retry_after remaining reset delay
+            for attempt in 1 2 3 4; do
+              if gh "$@" --include > "$gh_out" 2> "$gh_err"; then
+                # --include puts a status line and headers, then a blank line,
+                # before each page's body. Drop them.
+                awk 'hdr { if ($0 ~ /^\r?$/) hdr = 0; next }
+                     /^HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { hdr = 1; next }
+                     { print }' "$gh_out"
+                return 0
+              fi
+
+              # The last response's status and retry headers; "-" if absent.
+              read -r code retry_after remaining reset <<< "$(awk '
+                /^HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { code = $2; ra = rem = rst = "-"; hdr = 1; next }
+                hdr && /^\r?$/ { hdr = 0; next }
+                hdr {
+                  k = tolower($1); v = $2; sub(/\r$/, "", v)
+                  if (k == "retry-after:") ra = v
+                  else if (k == "x-ratelimit-remaining:") rem = v
+                  else if (k == "x-ratelimit-reset:") rst = v
+                }
+                END { print (code == "" ? "-" : code), (ra == "" ? "-" : ra), (rem == "" ? "-" : rem), (rst == "" ? "-" : rst) }
+              ' "$gh_out")"
+
+              if [ "$code" = 429 ] || { [ "$code" = 403 ] && {
+                [ "$retry_after" != - ] || [ "$remaining" = 0 ] || grep -qi 'rate limit' "$gh_out" "$gh_err"; }; }; then
+                if [[ $retry_after =~ ^[0-9]+$ ]]; then
+                  delay=$retry_after
+                elif [ "$remaining" = 0 ] && [[ $reset =~ ^[0-9]+$ ]]; then
+                  delay=$((reset - $(date +%s) + 1))
+                  if [ $delay -lt 1 ]; then delay=1; fi
+                else
+                  delay=60
+                fi
+              elif [[ $code =~ ^4 ]]; then
+                break
+              else
+                delay=$((attempt * 3))
+              fi
+
+              if [ $attempt = 4 ]; then break; fi
+              if [ $((SECONDS + delay)) -gt $retry_budget ]; then
+                echo "Not retrying: waiting ${delay}s would run past this job's time budget." >&2
+                break
+              fi
+              echo "GitHub answered ${code/-/nothing}; retrying in ${delay}s." >&2
+              sleep "$delay"
+            done
+            cat "$gh_err" >&2
+            return 1
+          }
+
+          # The helpers below return a status instead of exiting, so one failing
+          # never stops another from running. They report every failure
+          # explicitly: set -e doesn't apply inside a function called from an if.
+
+          # Dismisses this workflow's approvals on PR $pr that match the jq
+          # condition $1, with the message $2.
+          dismiss_approvals() {
+            local ids id status=0
+            if ! ids=$(gh_retry api "repos/$REPO/pulls/$pr/reviews" --paginate \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and .state == \"APPROVED\" and ($1)) | .id"); then
+              echo "::error::Couldn't list the reviews on PR #$pr."
+              return 1
+            fi
+            for id in $ids; do
+              if ! gh_retry api -X PUT "repos/$REPO/pulls/$pr/reviews/$id/dismissals" \
+                -f message="$2" -f event=DISMISS > /dev/null; then
+                echo "::error::Couldn't dismiss approval $id on PR #$pr."
+                status=1
+              fi
+            done
+            return $status
+          }
+
+          # Removes the label from PR $pr. It always tries the removal first,
+          # rather than reading the labels and acting on what it finds, so a
+          # failed read can't keep the label on. Succeeds if the label is gone
+          # (GitHub answers 404 if it was never there), or is confirmed absent
+          # after a failed removal; fails if it may still be on the PR.
+          remove_label() {
+            local err labels
+            if err=$(gh_retry api -X DELETE "repos/$REPO/issues/$pr/labels/$label_path" 2>&1 > /dev/null); then
+              return 0
+            fi
+            if grep -q '(HTTP 404)' <<< "$err"; then
+              return 0
+            fi
+            echo "Removing the label failed: $err"
+            if ! labels=$(gh_retry api "repos/$REPO/issues/$pr/labels" --paginate --jq '.[].name'); then
+              echo "::error::Couldn't remove the \"$LABEL\" label from PR #$pr, or check whether it's still there."
+              return 1
+            fi
+            if grep -qxF "$LABEL" <<< "$labels"; then
+              echo "::error::Couldn't remove the \"$LABEL\" label from PR #$pr."
+              return 1
+            fi
+            return 0
+          }
+
+          # Clears the label and every approval this workflow gave on PR $pr,
+          # whatever commit it was for, then ends the PR's reconciliation: failed
+          # if either cleanup did, or if $2 is "fail" (a read failed, so the PR
+          # may well be ready, and only a re-run can tell).
+          clear_ready() {
+            local status=0
+            if [ "${2:-}" = fail ]; then
+              echo "::error::PR #$pr: $1."
+              status=1
+            fi
+            echo "PR #$pr is not ready ($1); clearing any label and approval."
+            if ! remove_label; then status=1; fi
+            if ! dismiss_approvals "true" "Not ready at $sha: $1."; then status=1; fi
+            exit $status
+          }
+
+          # Reconciles PR $pr, whose head was $sha when listed. Runs in its own
+          # subshell with set -e, so its exits end only this PR's reconciliation.
+          # Once the PR is known, every failed read goes through clear_ready, so
+          # readiness from an older commit can't outlive an error.
+          reconcile() {
+            echo "PR #$pr, head $sha"
+
+            # Every check and status on the head, as "bucket<TAB>name" lines.
+            # This catches any check, including ones not in REQUIRED_WORKFLOWS.
+            local check_runs statuses results runs path conclusion pr_state head merge_state attempt approved
+            if ! check_runs=$(gh_retry api "repos/$REPO/commits/$sha/check-runs?per_page=100" --paginate |
+              jq -r '.check_runs[]
+                | (if .status != "completed" then "pending"
+                   elif .conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped" then "pass"
+                   else "fail" end) + "\t" + .name'); then
+              clear_ready "couldn't read the check runs on $sha" fail
+            fi
+            if ! statuses=$(gh_retry api "repos/$REPO/commits/$sha/status" |
+              jq -r '.statuses[]
+                | (if .state == "success" then "pass" elif .state == "pending" then "pending" else "fail" end)
+                  + "\t" + .context'); then
+              clear_ready "couldn't read the commit statuses on $sha" fail
+            fi
+            results=$(printf '%s\n%s\n' "$check_runs" "$statuses" | sed '/^$/d')
+            echo "Checks:"
+            echo "${results:-none}"
+
+            if grep -q '^fail' <<< "$results"; then
+              clear_ready "a check failed or was cancelled"
+            fi
+            if grep -q '^pending' <<< "$results"; then
+              clear_ready "checks still running"
+            fi
+
+            # The latest run of each workflow on the head, as "path<TAB>conclusion".
+            if ! runs=$(gh_retry api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" --paginate |
+              jq -rs '[.[].workflow_runs[]]
+                | group_by(.path)[]
+                | max_by(.created_at)
+                | "\(.path)\t\(if .status == "completed" then .conclusion else "pending" end)"'); then
+              clear_ready "couldn't read the workflow runs on $sha" fail
+            fi
+            echo "Workflows:"
+            echo "${runs:-none}"
+            for path in $REQUIRED_WORKFLOWS; do
+              conclusion=$(awk -F '\t' -v p="$path" '$1 == p { print $2 }' <<< "$runs")
+              if [ "$conclusion" != "success" ]; then
+                clear_ready "$path is ${conclusion:-not started}"
+              fi
+            done
+
+            # Re-read the PR. A push since it was listed makes these results
+            # stale, and that push's own CI runs will reconcile again. And GitHub
+            # must be willing to merge it: "behind" once main moves on, since
+            # main requires branches to be up to date. GitHub works mergeability
+            # out in the background after a change, reporting "unknown" until
+            # it's done, so give it a little time.
+            for attempt in 1 2 3 4 5 6; do
+              if ! pr_state=$(gh_retry api "repos/$REPO/pulls/$pr" --jq '"\(.head.sha) \(.mergeable_state)"'); then
+                clear_ready "couldn't re-read the pull request" fail
+              fi
+              if [ "${pr_state#* }" != unknown ] || [ $attempt = 6 ]; then break; fi
+              sleep 5
+            done
+            head=${pr_state%% *}
+            merge_state=${pr_state#* }
+            if [ "$head" != "$sha" ]; then
+              clear_ready "head moved to $head"
+            fi
+            if [ "$merge_state" = unknown ]; then
+              clear_ready "GitHub hasn't worked out whether it can merge" fail
+            fi
+            if [ "$merge_state" != clean ]; then
+              clear_ready "GitHub won't merge it yet: $merge_state"
+            fi
+
+            # Ready. The label goes on first: it's the signal, and it mustn't
+            # depend on the approval, which needs a repository setting.
+            local status=0
+            gh label create "$LABEL" -R "$REPO" --color 0E8A16 \
+              --description "Dependabot PR whose checks all passed" 2> /dev/null || true
+            if ! gh_retry api "repos/$REPO/issues/$pr/labels" -f "labels[]=$LABEL" > /dev/null; then
+              echo "::error::Couldn't add the \"$LABEL\" label to PR #$pr."
+              status=1
+            fi
+
+            # Approvals for older commits are stale; keep only one for this head.
+            # Failing to dismiss one doesn't make this head any less ready, so
+            # carry on, and fail at the end. The approval alone isn't retried:
+            # a repeat after an error that hid a success would approve twice.
+            if ! dismiss_approvals ".commit_id != \"$sha\"" "Superseded by $sha."; then status=1; fi
+            # Slurp the pages first: --jq would count each page on its own.
+            if ! approved=$(gh_retry api "repos/$REPO/pulls/$pr/reviews?per_page=100" --paginate |
+              jq -s --arg sha "$sha" '[.[][] | select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id == $sha)] | length'); then
+              echo "::error::Couldn't list the reviews on PR #$pr."
+              status=1
+            elif [ "$approved" = "0" ] && ! gh api "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f commit_id="$sha" \
+              -f body="Every check passed on $sha. Ready to squash-merge after a look at the changes." > /dev/null; then
+              echo "::error::Couldn't approve PR #$pr. Is \"Allow GitHub Actions to create and approve pull requests\" on in the repository's Actions settings?"
+              status=1
+            fi
+
+            if [ $status = 0 ]; then
+              echo "Labelled and approved PR #$pr at $sha." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit $status
+          }
+
+          # Every open pull request Dependabot opened from this repository, as
+          # "number:head" entries.
+          prs=$(gh_retry api "repos/$REPO/pulls?state=open&per_page=100" --paginate |
+            jq -r --arg repo "$REPO" '.[]
+              | select(.user.login == "dependabot[bot]" and .head.repo.full_name == $repo)
+              | "\(.number):\(.head.sha)"')
+          if [ -z "$prs" ]; then
+            echo "No open Dependabot pull requests; nothing to do."
+            exit 0
+          fi
+
+          # Reconcile each in turn; one failing doesn't stop the rest, but fails
+          # the job. The subshell runs as a plain command, not in an if or ||,
+          # so set -e holds inside it.
+          failed=0
+          for entry in $prs; do
+            pr=${entry%%:*}
+            sha=${entry#*:}
+            set +e
+            (set -e; reconcile)
+            rc=$?
+            set -e
+            if [ $rc != 0 ]; then failed=1; fi
+            echo
+          done
+          exit $failed
